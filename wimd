@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+
+# ══════════════════════════════════════════════════════════
+#  wimd — What Is My Address
+#  Usage: wimd [-v] [-h]
+#    -v   Include virtual interfaces (Docker, bridges, VPNs, loopback)
+#    -h   Show this help
+#  Install: sudo cp wimd /usr/local/bin/ && sudo chmod +x /usr/local/bin/wimd
+# ══════════════════════════════════════════════════════════
+
+# ── Guard ─────────────────────────────────────────────────
+if ! command -v ip &>/dev/null; then
+    echo "Error: 'ip' command not found. Install iproute2 first." >&2
+    exit 1
+fi
+
+# ── Flags ─────────────────────────────────────────────────
+SHOW_VIRTUAL=false
+
+usage() {
+    echo "Usage: wimd [-v] [-h]"
+    echo "  (no flags)  Show physical interfaces only"
+    echo "  -v          Also show virtual interfaces (Docker, bridges, VPNs, loopback)"
+    echo "  -h          Show this help message"
+}
+
+while getopts ":vh" opt; do
+    case $opt in
+        v) SHOW_VIRTUAL=true ;;
+        h) usage; exit 0 ;;
+        \?) echo "Unknown option: -$OPTARG  |  Use -h for help." >&2; exit 1 ;;
+    esac
+done
+
+# ── ANSI Colors ───────────────────────────────────────────
+R='\033[0m'
+BOLD='\033[1m'
+DIM='\033[2m'
+CYAN='\033[0;36m'
+BCYAN='\033[1;36m'
+GREEN='\033[0;32m'
+BGREEN='\033[1;32m'
+YELLOW='\033[0;33m'
+BYELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+BBLUE='\033[1;34m'
+MAGENTA='\033[0;35m'
+BMAGENTA='\033[1;35m'
+RED='\033[0;31m'
+BRED='\033[1;31m'
+
+# ── Table Config ──────────────────────────────────────────
+W=56
+LW=18
+VW=$((W - LW - 3))
+
+# ── Drawing Helpers ───────────────────────────────────────
+rep() { printf "%${2}s" | tr ' ' "${1}"; }
+
+top()    { echo -e "${BCYAN}+$(rep '=' $W)+${R}"; }
+bottom() { echo -e "${BCYAN}+$(rep '=' $W)+${R}"; }
+dsep()   { echo -e "${BCYAN}+$(rep '=' $W)+${R}"; }
+thin()   { echo -e "${BCYAN}+$(rep '-' $W)+${R}"; }
+blank()  { echo -e "${BCYAN}|$(rep ' ' $W)|${R}"; }
+
+title() {
+    local t="$1"
+    local tlen=${#t}
+    local lpad=$(( (W - tlen) / 2 ))
+    local rpad=$(( W - tlen - lpad ))
+    echo -e "${BCYAN}|${R}${BOLD}$(rep ' ' $lpad)${BYELLOW}${t}${R}$(rep ' ' $rpad)${BCYAN}|${R}"
+}
+
+section() {
+    # Dimmed centered section label
+    local t="[ $1 ]"
+    local tlen=${#t}
+    local lpad=$(( (W - tlen) / 2 ))
+    local rpad=$(( W - tlen - lpad ))
+    echo -e "${BCYAN}|${R}$(rep ' ' $lpad)${BOLD}${DIM}${t}${R}$(rep ' ' $rpad)${BCYAN}|${R}"
+}
+
+row() {
+    local label="$1"
+    local value="$2"
+    local vc="${3:-$BGREEN}"
+    value="${value:0:$VW}"
+    printf "${BCYAN}|${R} ${YELLOW}%-${LW}s${R} ${vc}%-${VW}s${R}${BCYAN}|${R}\n" "$label" "$value"
+}
+
+row_na() { row "$1" "N/A" "${DIM}${RED}"; }
+
+row_tag() {
+    # row with a colored [TAG] prefix before the value
+    local label="$1"
+    local tag="$2"
+    local value="$3"
+    local tc="$4"
+    local vc="${5:-$BGREEN}"
+    local tagged_val="[${tag}] ${value}"
+    tagged_val="${tagged_val:0:$VW}"
+    printf "${BCYAN}|${R} ${YELLOW}%-${LW}s${R} ${tc}[${tag}]${R} ${vc}%-$((VW - ${#tag} - 3))s${R}${BCYAN}|${R}\n" \
+        "$label" "$value"
+}
+
+# ── Virtual Interface Pattern ─────────────────────────────
+# Interfaces matching this are considered "virtual"
+VIRT_RE='^(lo|docker|br-|veth|virbr|vnet|tun|tap|dummy|ovs|flannel|cni|wg)'
+
+is_virtual() { [[ "$1" =~ $VIRT_RE ]]; }
+
+# ── Data Collection ───────────────────────────────────────
+
+HOSTNAME_VAL=$(hostname 2>/dev/null || echo "N/A")
+KERNEL=$(uname -r 2>/dev/null || echo "N/A")
+
+# Default route
+DEF_LINE=$(ip route show default 2>/dev/null | head -1)
+GATEWAY=$(awk '{print $3}' <<< "$DEF_LINE")
+DEF_IFACE=$(awk '{print $5}' <<< "$DEF_LINE")
+[ -z "$GATEWAY" ]   && GATEWAY="N/A"
+[ -z "$DEF_IFACE" ] && DEF_IFACE="N/A"
+
+# MAC of default interface
+if [ "$DEF_IFACE" != "N/A" ]; then
+    MAC=$(ip link show "$DEF_IFACE" 2>/dev/null | awk '/link\/ether/{print $2}')
+fi
+[ -z "$MAC" ] && MAC="N/A"
+
+# Physical IPv4 (skip loopback + virtual interface names)
+mapfile -t IFACES4 < <(
+    ip -o addr show 2>/dev/null \
+    | awk '$3=="inet" && $4!~/^127\./ {print $2, $4}' \
+    | while read -r iface addr; do
+        is_virtual "$iface" || echo "$iface $addr"
+      done
+)
+
+# Physical IPv6 (skip loopback, link-local, virtual interface names)
+mapfile -t IFACES6 < <(
+    ip -o addr show 2>/dev/null \
+    | awk '$3=="inet6" && $4!~/^::1/ && $4!~/^fe80/ {print $2, $4}' \
+    | while read -r iface addr; do
+        is_virtual "$iface" || echo "$iface $addr"
+      done
+)
+
+# Virtual IPv4 (loopback + virtual interface names, including their link-local)
+mapfile -t VIFACES4 < <(
+    ip -o addr show 2>/dev/null \
+    | awk '$3=="inet" {print $2, $4}' \
+    | while read -r iface addr; do
+        is_virtual "$iface" && echo "$iface $addr"
+      done
+)
+
+# Virtual IPv6 (all addresses on virtual interfaces, including link-local)
+mapfile -t VIFACES6 < <(
+    ip -o addr show 2>/dev/null \
+    | awk '$3=="inet6" {print $2, $4}' \
+    | while read -r iface addr; do
+        is_virtual "$iface" && echo "$iface $addr"
+      done
+)
+
+# DNS (max 2)
+DNS=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null \
+      | head -2 | paste -sd '   ' -)
+[ -z "$DNS" ] && DNS="N/A"
+
+# Link speed
+SPEED="N/A"
+if [ "$DEF_IFACE" != "N/A" ] && [ -f "/sys/class/net/${DEF_IFACE}/speed" ]; then
+    RAW_SPEED=$(cat "/sys/class/net/${DEF_IFACE}/speed" 2>/dev/null)
+    if [[ "$RAW_SPEED" =~ ^[0-9]+$ ]] && [ "$RAW_SPEED" -gt 0 ]; then
+        SPEED="${RAW_SPEED} Mb/s"
+    else
+        SPEED="N/A (virtual/unknown)"
+    fi
+fi
+
+# Link state
+LINK_STATE=""
+LINK_DISPLAY=""
+if [ "$DEF_IFACE" != "N/A" ]; then
+    LINK_STATE=$(ip link show "$DEF_IFACE" 2>/dev/null \
+                 | awk '/state/{for(i=1;i<=NF;i++) if($i=="state") print $(i+1)}')
+    if [ "$LINK_STATE" = "UP" ]; then
+        LINK_DISPLAY="${BGREEN}UP ●${R}"
+    else
+        LINK_DISPLAY="${BRED}${LINK_STATE:-N/A}${R}"
+    fi
+fi
+
+# Public IP
+PUBLIC_IP=""
+if command -v curl &>/dev/null; then
+    PUBLIC_IP=$(curl -s --max-time 4 https://api.ipify.org 2>/dev/null)
+fi
+[ -z "$PUBLIC_IP" ] && PUBLIC_IP="Unavailable (no internet?)"
+
+# ── Render ────────────────────────────────────────────────
+echo
+top
+blank
+
+if [ "$SHOW_VIRTUAL" = true ]; then
+    title "W I M D  —  What Is My Address  [-v]"
+else
+    title "W I M D  —  What Is My Address"
+fi
+
+blank
+dsep
+
+# System
+row "Hostname"    "$HOSTNAME_VAL"  "$BMAGENTA"
+row "Kernel"      "$KERNEL"        "${DIM}${CYAN}"
+thin
+
+# Interface
+row "Interface"   "$DEF_IFACE"     "$BBLUE"
+row "MAC Address" "$MAC"           "$BBLUE"
+row "Link Speed"  "$SPEED"         "${DIM}${BBLUE}"
+
+# Link state with inline color
+printf "${BCYAN}|${R} ${YELLOW}%-${LW}s${R} " "Link State"
+if [ -n "$LINK_STATE" ]; then
+    printf "${LINK_DISPLAY}%-$((VW - 2))s${BCYAN}|${R}\n" ""
+else
+    printf "${DIM}${RED}%-${VW}s${BCYAN}|${R}\n" "N/A"
+fi
+
+thin
+row "Gateway"     "$GATEWAY"       "$CYAN"
+row "DNS Servers" "$DNS"           "${DIM}${BCYAN}"
+dsep
+
+# ── Physical IPs ──────────────────────────────────────────
+section "Physical Interfaces"
+thin
+
+if [ ${#IFACES4[@]} -eq 0 ]; then
+    row_na "IPv4"
+else
+    for entry in "${IFACES4[@]}"; do
+        iface=$(awk '{print $1}' <<< "$entry")
+        addr=$(awk  '{print $2}' <<< "$entry")
+        row "IPv4 [$iface]" "$addr" "$BGREEN"
+    done
+fi
+
+if [ ${#IFACES6[@]} -gt 0 ]; then
+    thin
+    for entry in "${IFACES6[@]}"; do
+        iface=$(awk '{print $1}' <<< "$entry")
+        addr=$(awk  '{print $2}' <<< "$entry")
+        row "IPv6 [$iface]" "$addr" "$BBLUE"
+    done
+fi
+
+# ── Virtual IPs (only with -v) ────────────────────────────
+if [ "$SHOW_VIRTUAL" = true ]; then
+    dsep
+    section "Virtual Interfaces"
+    thin
+
+    if [ ${#VIFACES4[@]} -eq 0 ] && [ ${#VIFACES6[@]} -eq 0 ]; then
+        row "Virtual" "None found" "${DIM}${RED}"
+    else
+        for entry in "${VIFACES4[@]}"; do
+            iface=$(awk '{print $1}' <<< "$entry")
+            addr=$(awk  '{print $2}' <<< "$entry")
+            row "IPv4 [$iface]" "$addr" "${DIM}${BGREEN}"
+        done
+
+        if [ ${#VIFACES6[@]} -gt 0 ]; then
+            thin
+            for entry in "${VIFACES6[@]}"; do
+                iface=$(awk '{print $1}' <<< "$entry")
+                addr=$(awk  '{print $2}' <<< "$entry")
+                row "IPv6 [$iface]" "$addr" "${DIM}${BBLUE}"
+            done
+        fi
+    fi
+fi
+
+dsep
+row "Public IP" "$PUBLIC_IP" "$BYELLOW"
+bottom
+echo
